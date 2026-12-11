@@ -82,7 +82,7 @@ class EdgeDetector:
 
     name = "edge"
 
-    def __init__(self, max_angle_deg=12, thickness=10):
+    def __init__(self, max_angle_deg=6, thickness=8):
         self.max_slope = np.tan(np.radians(max_angle_deg))
         self.thickness = thickness
 
@@ -141,6 +141,9 @@ class Player:
         self.vy = 0.0
         self.dir = 0
         self.on_ground = False
+        self.blocked = False
+
+    auto_jump = False
 
     # --- collision helpers (solid is HxW uint8, 255 = platform) ------------ #
     def _cols(self, x):
@@ -161,7 +164,10 @@ class Player:
         if bot <= top:
             return False
         x0, x1 = self._cols(x)
-        return bool(solid[top:bot, x0:x1].any())
+        # Only a TALL obstacle is a wall; thin platforms (e.g. Hough lines) can be
+        # walked under/through, like one-way platforms in classic platformers.
+        rows = solid[top:bot, x0:x1].any(axis=1)
+        return int(rows.sum()) >= 0.6 * (bot - top)
 
     def jump(self):
         if self.on_ground:
@@ -173,10 +179,14 @@ class Player:
         if self.dir:
             nx = float(np.clip(self.x + self.dir * self.SPEED * dt,
                                self.W / 2, W - self.W / 2))
-            if not self._body_blocked(solid, nx, self.y):
+            self.blocked = self._body_blocked(solid, nx, self.y)
+            if not self.blocked:
                 self.x = nx
-            else:
-                self.dir = -self.dir  # bounce off walls
+            at_edge = nx <= self.W / 2 or nx >= W - self.W / 2
+            if at_edge or (self.blocked and not self.auto_jump):
+                self.dir = -self.dir  # bounce off walls / screen edges
+            elif self.blocked:
+                self.jump()  # auto mode: try to climb over the obstacle
         # Vertical: gravity, one-way platforms (land only while falling).
         self.vy += self.GRAVITY * dt
         ny = self.y + self.vy * dt
@@ -271,6 +281,7 @@ def render(frame, solid, player, coins, show_mask, hud):
 # Main loop
 # --------------------------------------------------------------------------- #
 def main():
+    global W, H
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--source", default="0", help="camera index or video file")
@@ -299,10 +310,16 @@ def main():
     player, coins = Player(), Coins()
     if args.auto_run:
         player.dir = 1
+        Player.auto_jump = True
 
     ok, frame = cap.read()
     if not ok:
         raise SystemExit("Empty source")
+    if frame.shape[0] > frame.shape[1]:  # portrait video (phone) -> keep aspect ratio
+        W, H = 540, 960
+        d = player.dir
+        player.reset()
+        player.dir = d
     frame = cv2.resize(frame, (W, H))
     bg_img = cv2.resize(cv2.imread(args.bg), (W, H)) if args.bg else frame
     for d in detectors.values():
@@ -313,7 +330,7 @@ def main():
         logf = open(args.log, "w", newline="")
         writer = csv.writer(logf)
         writer.writerow(["frame", "method", "alpha", "detect_ms", "total_ms",
-                         "flicker", "solid_frac", "player_y", "on_ground"])
+                         "flicker", "solid_frac", "player_x", "player_y", "on_ground"])
 
     out_vw = None
     if args.out:
@@ -357,7 +374,7 @@ def main():
             writer.writerow([idx, det.name, args.alpha, f"{detect_ms:.2f}",
                              f"{total_ms:.2f}", f"{flicker:.5f}",
                              f"{np.count_nonzero(solid) / solid.size:.4f}",
-                             f"{player.y:.1f}", int(player.on_ground)])
+                             f"{player.x:.1f}", f"{player.y:.1f}", int(player.on_ground)])
 
         # 4) render + input
         if out_vw is not None:
